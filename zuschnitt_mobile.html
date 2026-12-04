@@ -2078,6 +2078,31 @@ function drawPlate(canvas, plate) {
   });
 }
 
+// Genaue Entnahmeliste: welche Platten bzw. Balken aus welcher Lagerzeile
+function usedStockList(items, describe) {
+  const rows = new Map();
+  items.forEach((item) => {
+    if (item.placedParts.length === 0) return;
+    const nr = (item.id.match(/#(\d+)/) || [])[1] || '?';
+    if (!rows.has(nr)) rows.set(nr, { item, nr, count: 0 });
+    rows.get(nr).count++;
+  });
+  return [...rows.values()].sort((a, b) => a.nr - b.nr).map(({ item, nr, count }) =>
+    `• <strong>${count} × ${describe(item)}</strong> (Lagerzeile ${esc(nr)})<br>`).join('');
+}
+
+function renderUsedStock(plates, beams) {
+  const u = unitSuffix();
+  const plateList = usedStockList(plates, (p) =>
+    `Platte ${fromMm(p.w)} x ${fromMm(p.h)} x ${fromMm(p.thickness)} ${u}, ${esc(p.material)}`);
+  const beamList = usedStockList(beams, (b) =>
+    `Balken ${esc(b.profile || 'ohne Querschnitt')}, Länge ${fromMm(b.len)} ${u}, ${esc(b.material)}`);
+  let html = '';
+  if (plateList) html += `Diese Trägerplatten werden verwendet:<br>${plateList}`;
+  if (beamList) html += `Diese Balken werden verwendet:<br>${beamList}`;
+  if (html) qs('#resultText').insertAdjacentHTML('beforeend', `<div style="margin-top:10px;">${html}</div>`);
+}
+
 function renderResultText(stats, summaryList, totalPartsOrdered, beamStats, beamSummary, totalBeamPartsOrdered) {
   const placedPlateParts = summaryList.reduce((sum, s) => sum + s.placed, 0);
   const placedBeamParts = beamSummary.reduce((sum, s) => sum + s.placed, 0);
@@ -2275,6 +2300,7 @@ function berechneZuschnitt() {
   const beamStats = computeBeamStats(beams);
   renderCanvases(plates, beams);
   renderResultText(stats, summaryList, partsPool.length, beamStats, beamSummary, beamPartsPool.length);
+  renderUsedStock(plates, beams);
   renderSummaryTable(summaryList, beamSummary);
   renderWasteTable(plates);
   renderBeamWasteTable(beams);
