@@ -1133,7 +1133,7 @@ class Plate {
     return best;
   }
 
-  place(part, fit, kerf) {
+  place(part, fit, kerf, splitRule = 0) {
     const space = this.freeSpaces[fit.index];
     this.freeSpaces.splice(fit.index, 1);
 
@@ -1146,7 +1146,11 @@ class Plate {
 
     // Guillotine-Schnitt: entlang der größeren Restdimension aufteilen, damit
     // möglichst große zusammenhängende Restflächen entstehen.
-    if (remainingW > remainingH) {
+    // splitRule: 0 = wie oben, 1 = umgekehrt, 2 = immer quer, 3 = immer längs
+    const vertical = splitRule === 0 ? remainingW > remainingH
+      : splitRule === 1 ? remainingW <= remainingH
+      : splitRule === 3;
+    if (vertical) {
       if (remainingW > 0) this.freeSpaces.push({ x: space.x + wActual + kerf, y: space.y, w: remainingW - kerf, h: space.h });
       if (remainingH > 0) this.freeSpaces.push({ x: space.x, y: space.y + hActual + kerf, w: wActual, h: remainingH - kerf });
     } else {
@@ -1154,27 +1158,6 @@ class Plate {
       if (remainingW > 0) this.freeSpaces.push({ x: space.x + wActual + kerf, y: space.y, w: remainingW - kerf, h: hActual });
     }
     this.freeSpaces = this.freeSpaces.filter((s) => s.w > 0 && s.h > 0);
-  }
-}
-
-function packParts(plates, partsPool, kerf) {
-  const sorted = [...partsPool].sort((a, b) => (b.w * b.h) - (a.w * a.h));
-
-  for (const part of sorted) {
-    let bestPlate = null;
-    let bestFit = null;
-
-    for (const plate of plates) {
-      // Nur Platten mit passender Dicke UND passendem Material kommen infrage.
-      if (plate.thickness !== part.thickness || plate.material !== part.material) continue;
-      const fit = plate.findBestFit(part);
-      if (fit && (!bestFit || fit.score < bestFit.score)) {
-        bestFit = fit;
-        bestPlate = plate;
-      }
-    }
-
-    if (bestPlate) bestPlate.place(part, bestFit, kerf);
   }
 }
 
@@ -1202,21 +1185,243 @@ class Beam {
   get remaining() { return Math.max(0, this.len - this.pos); }
 }
 
-function packBeams(beams, beamPartsPool, kerf, beamSummary) {
-  const sorted = [...beamPartsPool].sort((a, b) => b.len - a.len);
-  for (const part of sorted) {
-    let best = null, bestLeft = Infinity;
-    for (const beam of beams) {
-      if (beam.profileKey !== part.profileKey || beam.materialKey !== part.materialKey) continue;
-      if (!beam.fits(part.len)) continue;
-      const left = beam.leftoverAfter(part.len);
-      if (left < bestLeft) { bestLeft = left; best = beam; }
+/* ============================== LAGERAUSWAHL-OPTIMIERUNG ============================== */
+/* Aus ALLEN vorhandenen Trägerplatten bzw. Balken wird die Kombination gesucht, die
+   (1) möglichst alle Teile aufnimmt, (2) die kleinste Gesamtfläche bzw. -länge
+   verbraucht, (3) mit weniger Stück auskommt, (4) weniger kostet und
+   (5) den größten zusammenhängenden Rest übrig lässt.
+   Der Rechenaufwand ist begrenzt, damit die Live-Berechnung am Handy flüssig bleibt.
+   Gleiche Eingaben ergeben immer das gleiche Ergebnis. */
+
+const SEARCH_BUDGET = 1500000;   // Rechenschritte je Material-Gruppe
+const MAX_COMBOS = 4000;         // max. geprüfte Lager-Kombinationen je Gruppe
+
+// Beschreibt, wie Platten bzw. Balken belegt werden
+const PLATE_MODE = {
+  groupOfStock: (s) => `${s.thickness}|${s.material}`,
+  groupOfPart: (p) => `${p.thickness}|${p.material}`,
+  typeKey: (s) => `${s.w}|${s.h}|${s.price}`,
+  stockSize: (s) => s.w * s.h,
+  partSize: (p) => p.w * p.h,
+  fitsEmpty: (p, s) => (p.w <= s.w && p.h <= s.h) || (p.rotatable && p.h <= s.w && p.w <= s.h),
+  fresh: (s) => new Plate(s.id, s.w, s.h, s.thickness, s.material, s.price),
+  find: (bin, p) => bin.findBestFit(p),
+  place: (bin, p, fit, kerf, rule) => bin.place(p, fit, kerf, rule),
+  cost: (bin) => bin.freeSpaces.length,
+  largestRest: (bin) => bin.freeSpaces.reduce((m, f) => Math.max(m, f.w * f.h), 0),
+  rules: [0, 1, 2, 3],
+  orders: [
+    (a, b) => (b.w * b.h) - (a.w * a.h),
+    (a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h) || Math.min(b.w, b.h) - Math.min(a.w, a.h),
+    (a, b) => Math.min(b.w, b.h) - Math.min(a.w, a.h) || Math.max(b.w, b.h) - Math.max(a.w, a.h),
+    (a, b) => b.h - a.h || b.w - a.w,
+    (a, b) => b.w - a.w || b.h - a.h,
+  ],
+};
+
+const BEAM_MODE = {
+  groupOfStock: (s) => `${s.profileKey}|${s.materialKey}`,
+  groupOfPart: (p) => `${p.profileKey}|${p.materialKey}`,
+  typeKey: (s) => `${s.len}|${s.price}`,
+  stockSize: (s) => s.len,
+  partSize: (p) => p.len,
+  fitsEmpty: (p, s) => p.len <= s.len + 1e-9,
+  fresh: (s) => new Beam(s.id, s.len, s.profileKey, s.profile, s.materialKey, s.material, s.price),
+  find: (bin, p) => (bin.fits(p.len) ? { score: bin.leftoverAfter(p.len) } : null),
+  place: (bin, p, fit, kerf) => bin.place(p, kerf),
+  cost: () => 1,
+  largestRest: (bin) => bin.remaining,
+  rules: [0],
+  orders: [(a, b) => b.len - a.len],
+};
+
+// Teile (in gegebener Reihenfolge) jeweils in die am besten passende Lücke aller Lagerstücke legen
+function fillBins(mode, bins, parts, kerf, rule, work) {
+  const left = [];
+  for (const part of parts) {
+    let bestBin = null, bestFit = null;
+    for (const bin of bins) {
+      work.ops += mode.cost(bin);
+      const fit = mode.find(bin, part);
+      if (fit && (!bestFit || fit.score < bestFit.score)) { bestFit = fit; bestBin = bin; }
     }
-    if (best) {
-      best.place(part, kerf);
-      beamSummary[part.sid].placed++;
+    if (bestBin) mode.place(bestBin, part, bestFit, kerf, rule);
+    else left.push(part);
+  }
+  return left;
+}
+
+function rateSolution(mode, bins, left) {
+  const used = bins.filter((b) => b.placedParts.length > 0);
+  return {
+    bins: used,
+    score: [
+      left.length,
+      left.reduce((s, p) => s + mode.partSize(p), 0),
+      used.reduce((s, b) => s + mode.stockSize(b), 0),
+      used.length,
+      used.reduce((s, b) => s + (b.price || 0), 0),
+      -used.reduce((m, b) => Math.max(m, mode.largestRest(b)), 0),
+    ],
+  };
+}
+
+function isBetter(a, b) {
+  if (!b) return true;
+  for (let i = 0; i < a.score.length; i++) {
+    if (Math.abs(a.score[i] - b.score[i]) > 1e-6) return a.score[i] < b.score[i];
+  }
+  return false;
+}
+
+// Ein Lagerstück nach dem anderen öffnen und jeweils die günstigste Größe wählen
+function buildSequential(mode, stock, parts, kerf, rule, strategy, work) {
+  const free = [...stock];
+  const bins = [];
+  let left = parts;
+  while (left.length && free.length) {
+    let pick = null;
+    const tried = new Set();
+    free.forEach((item, index) => {
+      const type = mode.typeKey(item);
+      if (tried.has(type)) return;
+      tried.add(type);
+      const bin = mode.fresh(item);
+      const rest = fillBins(mode, [bin], left, kerf, rule, work);
+      if (!bin.placedParts.length) return;
+      const placed = bin.placedParts.reduce((s, p) => s + mode.partSize(p), 0);
+      const size = mode.stockSize(item);
+      const all = rest.length === 0;
+      // 0: beste Ausnutzung, 1: am meisten unterbringen, 2: kleinstes Stück, das alles aufnimmt
+      const value = strategy === 1 ? placed - size * 1e-9
+        : (strategy === 2 && all) ? 1e18 - size
+        : placed / size + (all ? 1e-9 : 0);
+      if (!pick || value > pick.value) pick = { value, bin, rest, index };
+    });
+    if (!pick) break;
+    bins.push(pick.bin);
+    left = pick.rest;
+    free.splice(pick.index, 1);
+  }
+  return rateSolution(mode, bins, left);
+}
+
+// Lager-Kombinationen aufsteigend nach Gesamtgröße durchprobieren
+function searchCombos(mode, stock, parts, kerf, best, work) {
+  const types = new Map();
+  stock.forEach((s) => {
+    const key = mode.typeKey(s);
+    if (!types.has(key)) types.set(key, { item: s, qty: 0 });
+    types.get(key).qty++;
+  });
+  const list = [...types.values()];
+  const need = parts.reduce((s, p) => s + mode.partSize(p), 0);
+  const orders = mode.orders.map((cmp) => [...parts].sort(cmp));
+  const queue = [{ size: 0, n: 0, last: 0, counts: list.map(() => 0) }];
+
+  for (let popped = 0; queue.length && popped < MAX_COMBOS && work.ops < SEARCH_BUDGET; popped++) {
+    let min = 0;
+    for (let i = 1; i < queue.length; i++) {
+      if (queue[i].size < queue[min].size || (queue[i].size === queue[min].size && queue[i].n < queue[min].n)) min = i;
+    }
+    const combo = queue[min];
+    queue[min] = queue[queue.length - 1];
+    queue.pop();
+
+    // Größere Kombinationen können eine vollständige Lösung nicht mehr verbessern
+    if (best.score[0] === 0 && combo.size > best.score[2] + 1e-6) break;
+
+    for (let t = combo.last; t < list.length; t++) {
+      if (combo.counts[t] >= list[t].qty || combo.n >= parts.length) continue;
+      const counts = combo.counts.slice();
+      counts[t]++;
+      queue.push({ size: combo.size + mode.stockSize(list[t].item), n: combo.n + 1, last: t, counts });
+    }
+
+    if (combo.size < need) continue;
+    const items = [];
+    list.forEach((type, t) => { for (let q = 0; q < combo.counts[t]; q++) items.push(type.item); });
+    if (!parts.every((p) => items.some((s) => mode.fitsEmpty(p, s)))) continue;
+
+    let found = false;
+    for (let o = 0; o < orders.length && !found && work.ops < SEARCH_BUDGET; o++) {
+      for (const rule of mode.rules) {
+        const bins = items.map(mode.fresh);
+        const candidate = rateSolution(mode, bins, fillBins(mode, bins, orders[o], kerf, rule, work));
+        if (isBetter(candidate, best)) best = candidate;
+        if (candidate.score[0] === 0) { found = true; break; }
+      }
     }
   }
+  return best;
+}
+
+function optimizeGroup(mode, stock, parts, kerf) {
+  // Teile, die in kein Lagerstück passen, bleiben außen vor
+  const usable = parts.filter((p) => stock.some((s) => mode.fitsEmpty(p, s)));
+  const work = { ops: 0 };
+  let best = null;
+  const consider = (c) => { if (isBetter(c, best)) best = c; };
+
+  // Immer mindestens das bisherige Verfahren prüfen – das Ergebnis wird also nie schlechter
+  const bins = stock.map(mode.fresh);
+  consider(rateSolution(mode, bins, fillBins(mode, bins, [...usable].sort(mode.orders[0]), kerf, 0, work)));
+
+  const seqWork = { ops: 0 };
+  for (const cmp of mode.orders) {
+    const sorted = [...usable].sort(cmp);
+    for (const rule of mode.rules) {
+      for (let strategy = 0; strategy < 3; strategy++) {
+        if (seqWork.ops < SEARCH_BUDGET) consider(buildSequential(mode, stock, sorted, kerf, rule, strategy, seqWork));
+      }
+    }
+  }
+
+  best = searchCombos(mode, stock, usable, kerf, best, work);
+
+  // Zusätzliche Mischreihenfolgen (fester Startwert = reproduzierbar)
+  let seed = 12345;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const mixWork = { ops: 0 };
+  for (let i = 0; i < 600 && mixWork.ops < SEARCH_BUDGET && usable.length > 1; i++) {
+    const mixed = usable
+      .map((p) => ({ p, k: mode.partSize(p) * (0.5 + random()) }))
+      .sort((a, b) => b.k - a.k)
+      .map((x) => x.p);
+    consider(buildSequential(mode, stock, mixed, kerf, mode.rules[i % mode.rules.length], i % 3, mixWork));
+  }
+  return best;
+}
+
+// Je Material/Dicke bzw. Querschnitt optimieren und das Ergebnis auf das Lager übertragen
+function optimizeStock(mode, stock, pool, kerf) {
+  const groups = new Map();
+  stock.forEach((s) => {
+    const key = mode.groupOfStock(s);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  });
+  groups.forEach((items, key) => {
+    const parts = pool.filter((p) => mode.groupOfPart(p) === key);
+    if (!parts.length) return;
+    const taken = new Set();
+    optimizeGroup(mode, items, parts, kerf).bins.forEach((bin) => {
+      const target = items.find((s) => !taken.has(s) && mode.typeKey(s) === mode.typeKey(bin));
+      taken.add(target);
+      const id = target.id;
+      Object.assign(target, bin);
+      target.id = id;
+    });
+  });
+}
+
+function packParts(plates, partsPool, kerf) {
+  optimizeStock(PLATE_MODE, plates, partsPool, kerf);
+}
+
+function packBeams(beams, beamPartsPool, kerf, beamSummary) {
+  optimizeStock(BEAM_MODE, beams, beamPartsPool, kerf);
+  beams.forEach((beam) => beam.placedParts.forEach((p) => { beamSummary[p.sid].placed++; }));
 }
 
 function updateSummaryPlacedCounts(plates, summaryList) {
